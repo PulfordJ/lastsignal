@@ -1,3 +1,5 @@
+Source, my linkedin post: https://www.linkedin.com/pulse/lastsignal-automated-deadman-switch-system-works-via-john-pulford-2z1fe/?trackingId=6lXx9gb%2BRa6SGblNjDYz%2BA%3D%3D
+
 A good friend and brilliant engineer, Jordan Doyle, recently passed away unexpectedly in a terrible accident at only 25 years of age. In his thoughtful way, he had even set up a script meant to notify his family and provide instructions for such an event—but unfortunately, it never fired.
 
 There were a few practical challenges: 
