@@ -236,7 +236,7 @@ launchctl start com.yourusername.lastsignal
 
 ### Recipient Section
 
-- `max_time_since_last_checkin`: Maximum time since last successful check-in before sending emergency message
+- `max_time_since_last_checkin`: Maximum time since last successful check-in before sending emergency message. Automatic check-ins count from when the activity happened (e.g. the latest WHOOP data), not from when LastSignal read it
 - `output_retry_delay`: Duration to wait between emergency notification attempts
 - `last_signal_outputs`: Array of output configurations for emergency contacts
 

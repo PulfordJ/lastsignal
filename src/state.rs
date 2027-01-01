@@ -70,10 +70,22 @@ impl AppState {
     }
 
     pub fn record_checkin(&mut self) {
-        tracing::info!("Recording checkin at {}", Utc::now());
-        self.last_checkin = Some(Utc::now());
+        self.record_checkin_at(Utc::now());
+    }
+
+    /// Record a checkin that happened at `timestamp`, which may be in the past (e.g. the last
+    /// device activity). Returns false, changing nothing, if it is not newer than the last one.
+    pub fn record_checkin_at(&mut self, timestamp: DateTime<Utc>) -> bool {
+        let timestamp = timestamp.min(Utc::now());
+        if self.last_checkin.is_some_and(|last| timestamp <= last) {
+            return false;
+        }
+
+        tracing::info!("Recording checkin at {}", timestamp);
+        self.last_checkin = Some(timestamp);
         self.checkin_request_count = 0;
         self.last_checkin_request_sent = None;
+        true
     }
 
     pub fn record_checkin_request(&mut self) {
@@ -217,6 +229,14 @@ impl StateManager {
         self.save()
     }
 
+    pub fn record_checkin_at(&mut self, timestamp: DateTime<Utc>) -> Result<bool> {
+        let is_new = self.state.record_checkin_at(timestamp);
+        if is_new {
+            self.save()?;
+        }
+        Ok(is_new)
+    }
+
     pub fn record_checkin_request(&mut self) -> Result<()> {
         self.state.record_checkin_request();
         self.save()
@@ -323,6 +343,38 @@ mod tests {
         state.record_checkin_request_sent();
         state.record_checkin();
         assert!(!state.has_sent_checkin_request_recently(one_day));
+    }
+
+    #[test]
+    fn test_old_activity_does_not_restart_the_countdown() {
+        let mut state = AppState::default();
+        let max_time = ConfigDuration::from_days(45);
+        let activity = Utc::now() - Duration::days(44);
+
+        assert!(state.record_checkin_at(activity));
+        assert_eq!(state.last_checkin, Some(activity));
+        assert!(state.should_request_checkin(ConfigDuration::from_days(7)));
+        assert!(!state.should_fire_last_signal(max_time));
+
+        // Seeing the same activity again changes nothing, including the reminder spacing
+        state.record_checkin_request_sent();
+        assert!(!state.record_checkin_at(activity));
+        assert!(state.has_sent_checkin_request_recently(ConfigDuration::from_hours(24)));
+
+        // An older timestamp never moves the checkin back
+        assert!(!state.record_checkin_at(activity - Duration::days(2)));
+        assert_eq!(state.last_checkin, Some(activity));
+
+        // The last signal is due 45 days after the activity itself
+        state.last_checkin = Some(activity - Duration::days(1));
+        assert!(state.should_fire_last_signal(max_time));
+    }
+
+    #[test]
+    fn test_future_checkin_is_capped_at_now() {
+        let mut state = AppState::default();
+        assert!(state.record_checkin_at(Utc::now() + Duration::days(30)));
+        assert!(state.last_checkin.unwrap() <= Utc::now());
     }
 
     #[test]

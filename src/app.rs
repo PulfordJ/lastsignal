@@ -195,7 +195,7 @@ impl LastSignalApp {
         let message = self.message_adapter.generate_checkin_message()
             .context("Failed to generate checkin message")?;
 
-        let result = self.send_message_via_bidirectional_outputs(&message).await?;
+        let result = send_message_via_bidirectional_outputs(&self.checkin_outputs, &message).await?;
 
         match result {
             OutputResult::Success => {
@@ -409,58 +409,6 @@ impl LastSignalApp {
         Ok(())
     }
 
-    async fn send_message_via_bidirectional_outputs(&self, message: &str) -> Result<OutputResult> {
-        if self.checkin_outputs.is_empty() {
-            return Ok(OutputResult::Failed("No checkin outputs configured".to_string()));
-        }
-
-        for (i, output) in self.checkin_outputs.iter().enumerate() {
-            tracing::info!("Attempting to send message via {}", output.get_name());
-            
-            let health_ok = match output.health_check().await {
-                Ok(healthy) => {
-                    if !healthy {
-                        tracing::warn!("Health check failed for {}, skipping", output.get_name());
-                        false
-                    } else {
-                        true
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Health check error for {}: {}, skipping", output.get_name(), e);
-                    false
-                }
-            };
-
-            if !health_ok {
-                continue;
-            }
-
-            match output.send_message(message).await {
-                Ok(OutputResult::Success) => {
-                    tracing::info!("Message sent successfully via {}", output.get_name());
-                    return Ok(OutputResult::Success);
-                }
-                Ok(OutputResult::Failed(error)) => {
-                    tracing::warn!("Failed to send message via {}: {}", output.get_name(), error);
-                }
-                Ok(OutputResult::Skipped(reason)) => {
-                    tracing::info!("Message sending skipped via {}: {}", output.get_name(), reason);
-                    return Ok(OutputResult::Skipped(reason));
-                }
-                Err(e) => {
-                    tracing::error!("Error sending message via {}: {}", output.get_name(), e);
-                }
-            }
-
-            if i < self.checkin_outputs.len() - 1 {
-                tracing::info!("Trying next output immediately due to failure");
-            }
-        }
-
-        Ok(OutputResult::Failed("All checkin outputs failed".to_string()))
-    }
-
     async fn process_bidirectional_checkins(&mut self) -> Result<()> {
         tracing::info!("Starting process_bidirectional_checkins");
         let state = self.state_manager.get_state();
@@ -489,9 +437,12 @@ impl LastSignalApp {
                         if let crate::outputs::bidirectional::CheckinResponse::Found { timestamp, subject, from } = latest_response {
                             tracing::info!("Processing checkin response from {} at {}: {}", from, timestamp, subject);
                             
-                            // Record the checkin
-                            self.state_manager.record_checkin()
+                            // Record when the response happened, not when it was noticed
+                            let is_new = self.state_manager.record_checkin_at(*timestamp)
                                 .context("Failed to record checkin from bidirectional response")?;
+                            if !is_new {
+                                tracing::info!("No activity since the last recorded checkin");
+                            }
                             
                             // Mark all responses as processed up to this timestamp
                             mark_all_processed_until(&self.checkin_outputs, *timestamp).await?;
@@ -505,6 +456,69 @@ impl LastSignalApp {
         }
         
         Ok(())
+    }
+}
+
+/// Send via the first output that delivers the message. Check-only outputs such as WHOOP skip
+/// sending, which must not stop the remaining outputs from being tried.
+async fn send_message_via_bidirectional_outputs(
+    outputs: &[Box<dyn BidirectionalOutput>],
+    message: &str,
+) -> Result<OutputResult> {
+    if outputs.is_empty() {
+        return Ok(OutputResult::Failed("No checkin outputs configured".to_string()));
+    }
+
+    let mut skipped = None;
+
+    for (i, output) in outputs.iter().enumerate() {
+        tracing::info!("Attempting to send message via {}", output.get_name());
+        
+        let health_ok = match output.health_check().await {
+            Ok(healthy) => {
+                if !healthy {
+                    tracing::warn!("Health check failed for {}, skipping", output.get_name());
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Health check error for {}: {}, skipping", output.get_name(), e);
+                false
+            }
+        };
+
+        if !health_ok {
+            continue;
+        }
+
+        match output.send_message(message).await {
+            Ok(OutputResult::Success) => {
+                tracing::info!("Message sent successfully via {}", output.get_name());
+                return Ok(OutputResult::Success);
+            }
+            Ok(OutputResult::Failed(error)) => {
+                tracing::warn!("Failed to send message via {}: {}", output.get_name(), error);
+            }
+            Ok(OutputResult::Skipped(reason)) => {
+                tracing::info!("Message sending skipped via {}: {}", output.get_name(), reason);
+                skipped.get_or_insert(reason);
+                continue;
+            }
+            Err(e) => {
+                tracing::error!("Error sending message via {}: {}", output.get_name(), e);
+            }
+        }
+
+        if i < outputs.len() - 1 {
+            tracing::info!("Trying next output immediately due to failure");
+        }
+    }
+
+    match skipped {
+        Some(reason) => Ok(OutputResult::Skipped(reason)),
+        None => Ok(OutputResult::Failed("All checkin outputs failed".to_string())),
     }
 }
 
@@ -554,6 +568,42 @@ check_interval = "1h"
         
         let app = LastSignalApp::new().await?;
         Ok(app)
+    }
+
+    struct MockOutput(OutputResult);
+
+    #[async_trait::async_trait]
+    impl BidirectionalOutput for MockOutput {
+        async fn send_message(&self, _message: &str) -> Result<OutputResult> {
+            Ok(self.0.clone())
+        }
+        async fn health_check(&self) -> Result<bool> {
+            Ok(true)
+        }
+        fn get_name(&self) -> &str {
+            "mock"
+        }
+        async fn check_for_responses(
+            &self,
+            _since: Option<chrono::DateTime<chrono::Utc>>,
+        ) -> Result<Vec<crate::outputs::bidirectional::CheckinResponse>> {
+            Ok(vec![])
+        }
+        async fn mark_processed_until(&self, _timestamp: chrono::DateTime<chrono::Utc>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_check_only_output_does_not_block_reminders() {
+        let skip = || Box::new(MockOutput(OutputResult::Skipped("check-only".to_string()))) as Box<dyn BidirectionalOutput>;
+        let success = Box::new(MockOutput(OutputResult::Success));
+
+        let result = send_message_via_bidirectional_outputs(&[skip(), success], "hi").await.unwrap();
+        assert!(matches!(result, OutputResult::Success));
+
+        let result = send_message_via_bidirectional_outputs(&[skip()], "hi").await.unwrap();
+        assert!(matches!(result, OutputResult::Skipped(_)));
     }
 
     #[tokio::test]
