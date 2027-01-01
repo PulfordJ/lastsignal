@@ -21,56 +21,36 @@ pub struct WhoopOutput {
     _refresh_task_handle: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Deserialize, Debug)]
-struct WhoopCycleResponse {
-    records: Vec<WhoopCycle>,
-}
+const WHOOP_API_BASE: &str = "https://api.prod.whoop.com/developer/v2";
+
+/// Collections checked for activity: (name used in logs, path)
+const ACTIVITY_COLLECTIONS: [(&str, &str); 3] = [
+    ("cycle", "cycle"),
+    ("sleep", "activity/sleep"),
+    ("recovery", "recovery"),
+];
 
 #[derive(Deserialize, Debug)]
-struct WhoopCycle {
-    #[allow(dead_code)]
-    id: u32,
-    #[allow(dead_code)]
-    start: String,
-    #[allow(dead_code)]
-    end: Option<String>,
-    #[allow(dead_code)]
-    created_at: String,
+struct WhoopCollection {
+    records: Vec<WhoopRecord>,
+}
+
+/// Only the timestamp is read. IDs are deliberately left out: their format varies between
+/// collections and has changed over time (cycle IDs became negative in December 2026), and
+/// a strict ID type would make the whole response unreadable.
+#[derive(Deserialize, Debug)]
+struct WhoopRecord {
     updated_at: String,
 }
 
-#[derive(Deserialize, Debug)]
-struct WhoopSleepResponse {
-    records: Vec<WhoopSleep>,
-}
+fn parse_latest_timestamp(response_text: &str) -> Result<DateTime<Utc>> {
+    let collection: WhoopCollection = serde_json::from_str(response_text)
+        .context("Failed to parse response from WHOOP API")?;
+    let record = collection.records.first().context("No records found")?;
 
-#[derive(Deserialize, Debug)]
-struct WhoopSleep {
-    #[allow(dead_code)]
-    id: u32,
-    #[allow(dead_code)]
-    start: String,
-    #[allow(dead_code)]
-    end: String,
-    #[allow(dead_code)]
-    created_at: String,
-    updated_at: String,
-}
-
-#[derive(Deserialize, Debug)]
-struct WhoopRecoveryResponse {
-    records: Vec<WhoopRecovery>,
-}
-
-#[derive(Deserialize, Debug)]
-struct WhoopRecovery {
-    #[allow(dead_code)]
-    cycle_id: u32,
-    #[allow(dead_code)]
-    sleep_id: u32,
-    #[allow(dead_code)]
-    created_at: String,
-    updated_at: String,
+    Ok(DateTime::parse_from_rfc3339(&record.updated_at)
+        .context("Failed to parse updated_at timestamp")?
+        .with_timezone(&Utc))
 }
 
 impl WhoopOutput {
@@ -153,37 +133,36 @@ impl WhoopOutput {
 
     async fn get_most_recent_activity_timestamp(&self) -> Result<DateTime<Utc>> {
         let mut most_recent: Option<DateTime<Utc>> = None;
+        let mut errors = Vec::new();
 
-        // Check most recent cycle data
-        if let Ok(timestamp) = self.get_most_recent_cycle_timestamp().await {
-            most_recent = Some(most_recent.map_or(timestamp, |existing| existing.max(timestamp)));
+        for (name, path) in ACTIVITY_COLLECTIONS {
+            match self.get_latest_timestamp(path).await {
+                Ok(timestamp) => {
+                    most_recent = Some(most_recent.map_or(timestamp, |existing| existing.max(timestamp)));
+                }
+                Err(e) => {
+                    tracing::warn!("WHOOP: could not read {} data: {:#}", name, e);
+                    errors.push(format!("{}: {:#}", name, e));
+                }
+            }
         }
 
-        // Check most recent sleep data
-        if let Ok(timestamp) = self.get_most_recent_sleep_timestamp().await {
-            most_recent = Some(most_recent.map_or(timestamp, |existing| existing.max(timestamp)));
-        }
-
-        // Check most recent recovery data
-        if let Ok(timestamp) = self.get_most_recent_recovery_timestamp().await {
-            most_recent = Some(most_recent.map_or(timestamp, |existing| existing.max(timestamp)));
-        }
-
-        most_recent.context("No recent activity data found from WHOOP API")
+        most_recent.with_context(|| {
+            format!("No recent activity data found from WHOOP API ({})", errors.join("; "))
+        })
     }
 
-    async fn get_most_recent_cycle_timestamp(&self) -> Result<DateTime<Utc>> {
+    async fn get_latest_timestamp(&self, path: &str) -> Result<DateTime<Utc>> {
         let oauth_client = self.oauth_client.read().await;
         let access_token = oauth_client.get_valid_access_token().await?;
-        let url = "https://api.prod.whoop.com/developer/v1/cycle";
         let response = self
             .client
-            .get(url)
+            .get(format!("{}/{}", WHOOP_API_BASE, path))
             .bearer_auth(&access_token)
             .query(&[("limit", "1")])
             .send()
             .await
-            .context("Failed to fetch cycle data from WHOOP API")?;
+            .context("Failed to fetch data from WHOOP API")?;
 
         if !response.status().is_success() {
             anyhow::bail!("WHOOP API returned error: {}", response.status());
@@ -191,96 +170,10 @@ impl WhoopOutput {
 
         let response_text = response.text().await
             .context("Failed to read response text from WHOOP API")?;
-        
-        tracing::debug!("WHOOP cycle API full response: {}", response_text);
 
-        let cycle_response: WhoopCycleResponse = serde_json::from_str(&response_text)
-            .context("Failed to parse cycle response from WHOOP API")?;
+        tracing::debug!("WHOOP {} API full response: {}", path, response_text);
 
-        if cycle_response.records.is_empty() {
-            anyhow::bail!("No cycle data found");
-        }
-
-        let most_recent_cycle = &cycle_response.records[0];
-        let timestamp = DateTime::parse_from_rfc3339(&most_recent_cycle.updated_at)
-            .context("Failed to parse cycle updated_at timestamp")?
-            .with_timezone(&Utc);
-
-        Ok(timestamp)
-    }
-
-    async fn get_most_recent_sleep_timestamp(&self) -> Result<DateTime<Utc>> {
-        let oauth_client = self.oauth_client.read().await;
-        let access_token = oauth_client.get_valid_access_token().await?;
-        let url = "https://api.prod.whoop.com/developer/v1/activity/sleep";
-        let response = self
-            .client
-            .get(url)
-            .bearer_auth(&access_token)
-            .query(&[("limit", "1")])
-            .send()
-            .await
-            .context("Failed to fetch sleep data from WHOOP API")?;
-
-        if !response.status().is_success() {
-            anyhow::bail!("WHOOP API returned error: {}", response.status());
-        }
-
-        let response_text = response.text().await
-            .context("Failed to read response text from WHOOP API")?;
-        
-        tracing::debug!("WHOOP sleep API full response: {}", response_text);
-
-        let sleep_response: WhoopSleepResponse = serde_json::from_str(&response_text)
-            .context("Failed to parse sleep response from WHOOP API")?;
-
-        if sleep_response.records.is_empty() {
-            anyhow::bail!("No sleep data found");
-        }
-
-        let most_recent_sleep = &sleep_response.records[0];
-        let timestamp = DateTime::parse_from_rfc3339(&most_recent_sleep.updated_at)
-            .context("Failed to parse sleep updated_at timestamp")?
-            .with_timezone(&Utc);
-
-        Ok(timestamp)
-    }
-
-    async fn get_most_recent_recovery_timestamp(&self) -> Result<DateTime<Utc>> {
-        let oauth_client = self.oauth_client.read().await;
-        let access_token = oauth_client.get_valid_access_token().await?;
-        let url = "https://api.prod.whoop.com/developer/v1/recovery";
-        let response = self
-            .client
-            .get(url)
-            .bearer_auth(&access_token)
-            .query(&[("limit", "1")])
-            .send()
-            .await
-            .context("Failed to fetch recovery data from WHOOP API")?;
-
-        if !response.status().is_success() {
-            anyhow::bail!("WHOOP API returned error: {}", response.status());
-        }
-
-        let response_text = response.text().await
-            .context("Failed to read response text from WHOOP API")?;
-        
-        tracing::debug!("WHOOP recovery API full response: {}", response_text);
-
-        let recovery_response: WhoopRecoveryResponse = serde_json::from_str(&response_text)
-            .context("Failed to parse recovery response from WHOOP API")?;
-
-        if recovery_response.records.is_empty() {
-            anyhow::bail!("No recovery data found");
-        }
-
-        let most_recent_recovery = &recovery_response.records[0];
-        let timestamp = DateTime::parse_from_rfc3339(&most_recent_recovery.updated_at)
-            .context("Failed to parse recovery updated_at timestamp")?
-            .with_timezone(&Utc);
-
-        Ok(timestamp)
+        parse_latest_timestamp(&response_text)
     }
 }
 
@@ -374,6 +267,23 @@ impl BidirectionalOutput for WhoopOutput {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn test_parse_accepts_any_id_format() {
+        let expected = DateTime::parse_from_rfc3339("2030-01-02T03:04:05.678Z").unwrap();
+        for id in ["2000000001", "-2000000001", "9300000000", "\"00000000-0000-4000-8000-000000000001\""] {
+            let body = format!(
+                r#"{{"records":[{{"id":{},"updated_at":"2030-01-02T03:04:05.678Z","end":null}}],"next_token":"x"}}"#,
+                id
+            );
+            assert_eq!(parse_latest_timestamp(&body).unwrap(), expected, "id {}", id);
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_empty_records() {
+        assert!(parse_latest_timestamp(r#"{"records":[]}"#).is_err());
+    }
 
     #[tokio::test]
     async fn test_whoop_output_creation() {

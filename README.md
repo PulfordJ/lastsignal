@@ -231,7 +231,7 @@ launchctl start com.yourusername.lastsignal
 ### Checkin Section
 
 - `duration_between_checkins`: Duration to wait between check-in requests
-- `output_retry_delay`: Duration to wait between output attempts (ignored if health checks fail)
+- `output_retry_delay`: Minimum time between check-in reminders while a check-in is overdue (e.g. `"24h"` for one a day). If a reminder fails to send, it is retried at the next `check_interval`
 - `outputs`: Array of output configurations for check-in reminders
 
 ### Recipient Section

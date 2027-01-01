@@ -10,6 +10,10 @@ use crate::duration_parser::ConfigDuration;
 pub struct AppState {
     pub last_checkin: Option<DateTime<Utc>>,
     pub last_checkin_request: Option<DateTime<Utc>>,
+    /// When a checkin request was last actually delivered. Unlike `last_checkin_request`,
+    /// this is not updated when sending fails, so failures are retried on the next cycle.
+    #[serde(default)]
+    pub last_checkin_request_sent: Option<DateTime<Utc>>,
     pub last_signal_fired: Option<DateTime<Utc>>,
     pub checkin_request_count: u32,
     pub version: String,
@@ -25,6 +29,7 @@ impl Default for AppState {
         Self {
             last_checkin: None,
             last_checkin_request: None,
+            last_checkin_request_sent: None,
             last_signal_fired: None,
             checkin_request_count: 0,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -68,12 +73,18 @@ impl AppState {
         tracing::info!("Recording checkin at {}", Utc::now());
         self.last_checkin = Some(Utc::now());
         self.checkin_request_count = 0;
+        self.last_checkin_request_sent = None;
     }
 
     pub fn record_checkin_request(&mut self) {
         tracing::info!("Recording checkin request at {}", Utc::now());
         self.last_checkin_request = Some(Utc::now());
         self.checkin_request_count += 1;
+    }
+
+    pub fn record_checkin_request_sent(&mut self) {
+        self.record_checkin_request();
+        self.last_checkin_request_sent = self.last_checkin_request;
     }
 
     pub fn record_last_signal_fired(&mut self) {
@@ -133,6 +144,13 @@ impl AppState {
                 days_since >= duration_between_checkins.as_days() as i64
             }
         }
+    }
+
+    /// True if a checkin request was delivered less than `output_retry_delay` ago
+    pub fn has_sent_checkin_request_recently(&self, output_retry_delay: ConfigDuration) -> bool {
+        self.last_checkin_request_sent.is_some_and(|sent| {
+            Utc::now().signed_duration_since(sent).num_seconds() < output_retry_delay.as_secs() as i64
+        })
     }
 
     pub fn should_fire_last_signal(&self, max_time_since_last_checkin: ConfigDuration) -> bool {
@@ -201,6 +219,11 @@ impl StateManager {
 
     pub fn record_checkin_request(&mut self) -> Result<()> {
         self.state.record_checkin_request();
+        self.save()
+    }
+
+    pub fn record_checkin_request_sent(&mut self) -> Result<()> {
+        self.state.record_checkin_request_sent();
         self.save()
     }
 
@@ -275,6 +298,38 @@ mod tests {
         
         // Should request checkin after 7 days
         assert!(state.should_request_checkin(seven_days));
+    }
+
+    #[test]
+    fn test_checkin_requests_are_spaced_by_retry_delay() {
+        let mut state = AppState::default();
+        let one_day = ConfigDuration::from_hours(24);
+
+        assert!(!state.has_sent_checkin_request_recently(one_day));
+
+        // A failed attempt does not hold back the next one
+        state.record_checkin_request();
+        assert!(!state.has_sent_checkin_request_recently(one_day));
+
+        state.record_checkin_request_sent();
+        assert!(state.has_sent_checkin_request_recently(one_day));
+
+        state.last_checkin_request_sent = Some(Utc::now() - Duration::hours(23));
+        assert!(state.has_sent_checkin_request_recently(one_day));
+        state.last_checkin_request_sent = Some(Utc::now() - Duration::hours(24));
+        assert!(!state.has_sent_checkin_request_recently(one_day));
+
+        // A checkin starts a new round of requests
+        state.record_checkin_request_sent();
+        state.record_checkin();
+        assert!(!state.has_sent_checkin_request_recently(one_day));
+    }
+
+    #[test]
+    fn test_loads_state_without_request_sent_field() {
+        let json = r#"{"last_checkin":null,"last_checkin_request":"2030-01-02T03:04:05Z","last_signal_fired":null,"checkin_request_count":51,"version":"0.2.0"}"#;
+        let state: AppState = serde_json::from_str(json).unwrap();
+        assert!(state.last_checkin_request_sent.is_none());
     }
 
     #[test]

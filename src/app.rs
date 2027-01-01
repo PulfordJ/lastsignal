@@ -135,8 +135,12 @@ impl LastSignalApp {
         // Check if we need to request a checkin
         tracing::info!("Checking if we should request checkin...");
         if self.should_request_checkin().await? {
-            tracing::info!("Time to request checkin");
-            self.request_checkin().await?;
+            if self.state_manager.get_state().has_sent_checkin_request_recently(self.config.checkin.output_retry_delay) {
+                tracing::info!("Checkin overdue, but a request was already sent within the last {}", self.config.checkin.output_retry_delay);
+            } else {
+                tracing::info!("Time to request checkin");
+                self.request_checkin().await?;
+            }
         } else {
             tracing::info!("No checkin request needed");
         }
@@ -196,7 +200,7 @@ impl LastSignalApp {
         match result {
             OutputResult::Success => {
                 tracing::info!("Checkin request sent successfully");
-                self.state_manager.record_checkin_request()
+                self.state_manager.record_checkin_request_sent()
                     .context("Failed to record checkin request")?;
             }
             OutputResult::Failed(error) => {
